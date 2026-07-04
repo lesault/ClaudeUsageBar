@@ -67,6 +67,24 @@ enum Parse {
         return isoPlain.date(from: s)
     }
 
+    /// An HTTP `Retry-After` header (RFC 9110 §10.2.3) as a non-negative delay in
+    /// seconds from `now`. Accepts either delta-seconds ("120") or an HTTP-date
+    /// ("Wed, 21 Oct 2015 07:28:00 GMT"). Returns nil when the header is absent or
+    /// unparseable (caller falls back to its own backoff); a value in the past
+    /// clamps to 0. Never negative, never non-finite — so the caller can't schedule
+    /// a bogus timer from a hostile header.
+    static func retryAfter(_ header: String?, now: Date) -> TimeInterval? {
+        guard let raw = header?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return nil }
+        if let secs = Double(raw) {                       // delta-seconds form
+            return secs.isFinite ? max(0, secs) : nil
+        }
+        if let d = httpDate.date(from: raw) {             // HTTP-date form
+            return max(0, d.timeIntervalSince(now))
+        }
+        return nil
+    }
+
     // Cached formatters — construction is expensive and these run per render/poll.
     // Read-only after setup (no formatOptions mutation), so safe to share across the
     // background parse and the main-thread render.
@@ -80,6 +98,60 @@ enum Parse {
         f.formatOptions = [.withInternetDateTime]
         return f
     }()
+    // RFC 1123 fixed-format date, the canonical HTTP-date form for Retry-After.
+    // POSIX locale + GMT so parsing is independent of the user's locale/timezone.
+    private static let httpDate: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(identifier: "GMT")
+        f.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+        return f
+    }()
+}
+
+// MARK: - Poll scheduling
+
+// Pure backoff/cooldown arithmetic, kept out of main.swift so the scheduling
+// decision is unit-testable without launching AppKit (see Tests.swift).
+enum Backoff {
+    static let base: TimeInterval = 60           // steady-state poll interval
+    static let cap: TimeInterval = 300           // exponential-backoff ceiling (5 min)
+    static let maxRetryAfter: TimeInterval = 3600 // ceiling on a server-supplied cooldown (1 h)
+
+    /// Exponential backoff for a run of consecutive failures: 60 s, 120, 240, then
+    /// pinned at the 300 s cap.
+    static func failureInterval(failures: Int) -> TimeInterval {
+        min(cap, base * Double(1 << min(max(0, failures), 3)))
+    }
+
+    /// A server `Retry-After` delay (seconds) resolved to an absolute instant from
+    /// `now`, clamped to `maxRetryAfter` so a hostile/huge header can't freeze polling
+    /// indefinitely. Returns nil when there is no cooldown to honor.
+    static func cooldownUntil(retryAfter: TimeInterval?, now: Date) -> Date? {
+        guard let ra = retryAfter else { return nil }
+        return now.addingTimeInterval(min(maxRetryAfter, max(0, ra)))
+    }
+
+    /// Fold a freshly-observed failure into the standing cooldown. A new `Retry-After`
+    /// extends the deadline (the later instant wins); a failure carrying *no* header
+    /// must NOT erase a still-pending server cooldown — it's preserved until it lapses,
+    /// then dropped. This stops an unrelated header-less failure (a timeout, a 5xx)
+    /// during a cooldown from silently resuming polling and re-tripping the rate limit.
+    static func mergedCooldown(current: Date?, retryAfter: TimeInterval?, now: Date) -> Date? {
+        let fresh = cooldownUntil(retryAfter: retryAfter, now: now)
+        let pending = current.flatMap { $0 > now ? $0 : nil }   // drop an expired cooldown
+        guard let f = fresh else { return pending }
+        guard let p = pending else { return f }
+        return max(f, p)
+    }
+
+    /// The next poll delay: never shorter than the failure backoff, and never earlier
+    /// than a server-imposed cooldown. Always in `[base, maxRetryAfter]`.
+    static func nextInterval(failures: Int, cooldownUntil: Date?, now: Date) -> TimeInterval {
+        let backoff = failureInterval(failures: failures)
+        guard let until = cooldownUntil else { return backoff }
+        return max(backoff, max(0, until.timeIntervalSince(now)))
+    }
 }
 
 // MARK: - Formatting
