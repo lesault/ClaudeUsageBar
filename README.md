@@ -35,9 +35,22 @@ Reads your existing Claude Code OAuth token from the macOS Keychain
 `Bearer` header to that endpoint over a dedicated ephemeral session that refuses
 redirects; it is never logged, stored, or shown.
 
+## Requirements
+
+- **macOS 13 (Ventura) or later.**
+- **Xcode Command Line Tools** — provides `swiftc` to build from source. If
+  `./build.sh` reports `swiftc: command not found`, run `xcode-select --install`.
+- **Claude Code, installed and signed in.** This app has no login of its own — it
+  reads the OAuth token that Claude Code stores in your Keychain
+  (`Claude Code-credentials`). If you don't use Claude Code, or aren't signed in,
+  there's no token to read and the indicator shows `⚠︎` with
+  `Unavailable: No token in Keychain`.
+
 ## Install
 
 ```bash
+git clone https://github.com/lesault/ClaudeUsageBar.git
+cd ClaudeUsageBar
 ./build.sh   # compiles, installs to ~/Applications, installs the launchd agent, and starts it
 ```
 
