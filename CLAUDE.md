@@ -12,9 +12,12 @@ manager**. That constraint is load-bearing; do not add one.
   finite/clamp/missing-window guards), and `Fmt` (countdown/clock/time). Compiled
   into both the app and the test runner so it can be unit-tested headlessly.
 - **`main.swift`** — the AppKit shell. `NSStatusItem` menu-bar accessory
-  (`LSUIElement`), a self-rescheduling `Timer` poll (60 s, backs off on failure),
-  the Keychain read, the `URLSession` call to the Anthropic OAuth usage endpoint,
-  and menu render. The blocking Keychain read runs off the main thread.
+  (`LSUIElement`), a self-rescheduling `Timer` poll (60 s, backs off on failure,
+  and honors a server `Retry-After` on throttling responses — capped at 1 h — in
+  place of the normal backoff), the Keychain read, the `URLSession` call to the
+  Anthropic OAuth usage endpoint, and menu render. The blocking Keychain read runs
+  off the main thread. The backoff/cooldown interval decision is pure logic in
+  `Core.swift` (`Backoff`) so it stays testable.
 - **`Tests.swift` + `run-tests.sh`** — dependency-free test runner (`swiftc`
   compiles `Core.swift` + `Tests.swift`; no package manager). Covers parsing,
   formatting, severity, and the crash/degradation guards.
@@ -53,6 +56,14 @@ manager**. That constraint is load-bearing; do not add one.
 7. **Reset times are UTC on the wire, local in the UI.** `resets_at` is ISO-8601
    with offset; parse as absolute, display in the user's timezone. Countdown is
    computed at render time, not cached.
+8. **A server `Retry-After` is honored but bounded.** A throttling/overload
+   response's (429, 529 Overloaded, 503) `Retry-After` — delta-seconds or
+   HTTP-date — sets the next poll's
+   minimum delay, but is always clamped to ≤1 h so a hostile or malformed header
+   cannot stall polling indefinitely (and negative/non-finite values never produce
+   a bogus timer). An absent/unparseable header falls back to the normal
+   exponential backoff. Parsing (`Parse.retryAfter`) and the interval decision
+   (`Backoff`) are pure, in `Core.swift`, and unit-tested.
 
 ## Data source
 

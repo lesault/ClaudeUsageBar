@@ -41,34 +41,47 @@ enum Fetcher {
         return inner["accessToken"] as? String
     }
 
-    /// Calls back with (usage, error). Exactly one is non-nil. The completion runs on
-    /// a background queue — the caller hops to the main thread before touching UI.
-    static func fetch(completion: @escaping (Usage?, String?) -> Void) {
+    /// Calls back with (usage, error, retryAfter). `usage` is non-nil only on success;
+    /// otherwise `error` describes the failure. `retryAfter` is the server-requested
+    /// cooldown in seconds, set only when a throttling response (e.g. 429/503) carries
+    /// a `Retry-After` header — the caller waits at least that long before polling
+    /// again. The completion runs on a background queue — the caller hops to the main
+    /// thread before touching UI.
+    static func fetch(completion: @escaping (Usage?, String?, TimeInterval?) -> Void) {
         guard let token = readToken() else {
-            completion(nil, "No token in Keychain"); return
+            completion(nil, "No token in Keychain", nil); return
         }
         var req = URLRequest(url: endpoint)
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
         req.timeoutInterval = 15
         session.dataTask(with: req) { data, resp, err in
-            if let err = err { completion(nil, err.localizedDescription); return }
+            if let err = err { completion(nil, err.localizedDescription, nil); return }
             guard let http = resp as? HTTPURLResponse else {
-                completion(nil, "No response"); return
+                completion(nil, "No response", nil); return
             }
             guard http.statusCode == 200 else {
+                // Honor a server-supplied Retry-After ONLY on throttling/overload
+                // responses so we back off exactly as long as asked. 429 = rate limited,
+                // 529 = Anthropic "Overloaded", 503 = unavailable. Other failures (e.g. a
+                // 401 expired token) must NOT arm a cooldown — that would suppress the
+                // user's menu-open recovery after re-login.
+                let throttled = [429, 503, 529].contains(http.statusCode)
+                let retry = throttled
+                    ? Parse.retryAfter(http.value(forHTTPHeaderField: "Retry-After"), now: Date())
+                    : nil
                 let hint = http.statusCode == 401 ? " — open Claude Code to refresh login" : ""
-                completion(nil, "HTTP \(http.statusCode)\(hint)"); return
+                completion(nil, "HTTP \(http.statusCode)\(hint)", retry); return
             }
             guard let data = data,
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-            else { completion(nil, "Bad JSON"); return }
+            else { completion(nil, "Bad JSON", nil); return }
             guard let u = Parse.usage(obj, now: Date()) else {
                 // 200 but no usable window (missing/renamed/garbage fields): treat as a
                 // failed fetch so the UI keeps last-good numbers + ⚠︎, never a false 0%.
-                completion(nil, "Unexpected usage response"); return
+                completion(nil, "Unexpected usage response", nil); return
             }
-            completion(u, nil)
+            completion(u, nil, nil)
         }.resume()
     }
 }
@@ -95,9 +108,7 @@ final class Controller: NSObject, NSMenuDelegate {
     private var timer: Timer?
     private var inFlight = false
     private var failures = 0
-
-    private static let basePoll: TimeInterval = 60
-    private static let maxPoll: TimeInterval = 300
+    private var retryUntil: Date?        // server-imposed earliest next fetch (from a Retry-After)
 
     func start() {
         item.button?.title = "…"
@@ -109,10 +120,12 @@ final class Controller: NSObject, NSMenuDelegate {
 
     // Self-rescheduling poll: 60 s on success, exponential backoff to a 5-minute cap
     // while failing (avoids hammering the endpoint through, e.g., an expired-token
-    // 401). Tolerance lets the OS coalesce wakeups to save energy.
+    // 401). A server Retry-After (from a 429/503) overrides the cap: we never poll
+    // before `retryUntil`. The interval decision is pure logic in Backoff (Core.swift)
+    // so it stays testable. Tolerance lets the OS coalesce wakeups to save energy.
     private func scheduleNext() {
         timer?.invalidate()
-        let interval = min(Controller.maxPoll, Controller.basePoll * Double(1 << min(failures, 3)))
+        let interval = Backoff.nextInterval(failures: failures, cooldownUntil: retryUntil, now: Date())
         let t = Timer(timeInterval: interval, repeats: false) { [weak self] _ in self?.refresh() }
         t.tolerance = interval * 0.25
         RunLoop.main.add(t, forMode: .common)
@@ -123,14 +136,20 @@ final class Controller: NSObject, NSMenuDelegate {
         if inFlight { return }               // coalesce overlapping timer/menu/manual triggers
         inFlight = true
         DispatchQueue.global(qos: .utility).async {
-            Fetcher.fetch { [weak self] usage, error in
+            Fetcher.fetch { [weak self] usage, error, retryAfter in
                 DispatchQueue.main.async {
                     guard let self = self else { return }
                     self.inFlight = false
                     if let u = usage {
                         self.current = u; self.lastError = nil; self.failures = 0
+                        self.retryUntil = nil
                     } else {
                         self.lastError = error; self.failures += 1
+                        // Honor a server Retry-After (clamped so a hostile header can't
+                        // freeze the widget), but never let a header-less failure erase a
+                        // still-pending cooldown — that would re-trip the rate limit.
+                        self.retryUntil = Backoff.mergedCooldown(
+                            current: self.retryUntil, retryAfter: retryAfter, now: Date())
                     }
                     self.render()
                     self.scheduleNext()
@@ -173,6 +192,14 @@ final class Controller: NSObject, NSMenuDelegate {
         btn.attributedTitle = attr
     }
 
+    // While a server Retry-After cooldown is active, say so — otherwise a frozen
+    // "Updated HH:mm" timestamp reads like a hung app rather than a deliberate wait.
+    private func addCooldownRow(_ m: NSMenu) {
+        if let until = retryUntil, Date() < until {
+            m.addItem(disabledRow("Rate limited · retry at \(Fmt.clock(until, weekly: false))"))
+        }
+    }
+
     private func disabledRow(_ s: String, indent: Bool = false) -> NSMenuItem {
         let it = NSMenuItem(title: (indent ? "    " : "") + s, action: nil, keyEquivalent: "")
         it.isEnabled = false
@@ -202,8 +229,10 @@ final class Controller: NSObject, NSMenuDelegate {
             menu.addItem(.separator())
             menu.addItem(disabledRow("Updated \(Fmt.time(u.fetchedAt))"))
             if let e = lastError { menu.addItem(disabledRow("⚠︎ \(e)")) }
+            addCooldownRow(menu)
         } else if let e = lastError {
             menu.addItem(disabledRow("Unavailable: \(e)"))
+            addCooldownRow(menu)
         } else {
             menu.addItem(disabledRow("Loading…"))
         }
@@ -215,8 +244,11 @@ final class Controller: NSObject, NSMenuDelegate {
     }
 
     // Refresh data when the menu opens only if what we have is stale (>30 s), so
-    // rapid opens don't spawn a fetch each time.
+    // rapid opens don't spawn a fetch each time. While a server Retry-After cooldown
+    // is in effect, don't auto-fetch — that would defeat the backoff and re-trip the
+    // rate limit. (The explicit "Refresh Now" item is still honored.)
     func menuWillOpen(_ menu: NSMenu) {
+        if let until = retryUntil, Date() < until { return }
         if current == nil || Date().timeIntervalSince(current!.fetchedAt) > 30 {
             refresh()
         }

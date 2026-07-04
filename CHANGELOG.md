@@ -34,6 +34,15 @@ Keep the `[Unreleased]` section in reverse-chronological order.
   instance from a manual `open` after a rebuild.
 
 ### Added
+- Honors the HTTP `Retry-After` header on throttling/overload responses (`429`,
+  `529` Overloaded, `503`):
+  when the server asks the app to wait, the next poll is delayed at least that
+  long (capped at 1 hour) instead of retrying on the shorter exponential-backoff
+  schedule. During the cooldown the dropdown shows a `Rate limited · retry at
+  <clock>` row and opening the menu no longer forces a refresh (the explicit
+  **Refresh Now** item still works). This stops the app from re-tripping a rate
+  limit while the `⚠︎` marker is showing. The backoff/cooldown interval decision
+  is pure, testable logic in `Core.swift` (`Backoff`).
 - Extracted the pure logic into `Core.swift` and added a dependency-free test
   runner (`Tests.swift` + `run-tests.sh`, compiled with `swiftc`, no package
   manager) covering parsing, formatting, severity thresholds, and the crash/

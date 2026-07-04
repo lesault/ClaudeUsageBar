@@ -26,6 +26,13 @@ each time the menu opens (it doesn't tick while the menu stays open). Polls ever
 60 seconds on success, backing off to a 5-minute maximum while a fetch keeps
 failing, plus a refresh on menu-open when the current data is stale.
 
+If the server responds to a poll with a rate-limit / overload / unavailable status
+(HTTP 429, 529, or 503) carrying a `Retry-After` header, the app waits at least that long
+(capped at 1 hour) before polling again, rather than re-tripping the limit on the
+normal backoff schedule. During that cooldown the dropdown shows a `Rate limited ·
+retry at <clock>` row, and opening the menu does **not** force a refresh — use
+**Refresh Now** if you want to try immediately.
+
 ## How it works
 
 Reads your existing Claude Code OAuth token from the macOS Keychain
