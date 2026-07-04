@@ -1,0 +1,5 @@
+# Governance machinery — not part of the shippable widget
+.claude/
+
+# macOS
+.DS_Store
